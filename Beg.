@@ -1,0 +1,489 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sqlite3
+import sys
+import unittest
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from typing import Iterable, Iterator, Literal
+
+EntryKind = Literal["cost", "revenue"]
+VALID_KINDS: set[str] = {"cost", "revenue"}
+CENT = Decimal("0.01")
+
+
+def to_decimal(value: str | int | float | Decimal) -> Decimal:
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid numeric amount: {value!r}") from exc
+    if dec < 0:
+        raise ValueError(f"Amount must be non-negative, got {dec}.")
+    return dec.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    category: str
+    amount: Decimal
+    kind: EntryKind
+    note: str = ""
+    created_at: str = ""
+    entry_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in VALID_KINDS:
+            raise ValueError(f"Invalid kind '{self.kind}'. Expected one of {sorted(VALID_KINDS)}.")
+        clean_category = self.category.strip().lower()
+        if not clean_category:
+            raise ValueError("Category cannot be empty.")
+        object.__setattr__(self, "category", clean_category)
+        object.__setattr__(self, "amount", to_decimal(self.amount))
+        if not self.created_at:
+            object.__setattr__(
+                self, "created_at", datetime.now(timezone.utc).isoformat(timespec="seconds")
+            )
+
+    @property
+    def signed_amount(self) -> Decimal:
+        return self.amount if self.kind == "revenue" else -self.amount
+
+    @property
+    def month_key(self) -> str:
+        return self.created_at[:7]  # YYYY-MM
+
+    def to_serializable(self) -> dict[str, object]:
+        data = asdict(self)
+        data["amount"] = float(self.amount)
+        return data
+
+
+class LedgerStore:
+    """SQLite persistence layer with transactions and budget thresholds."""
+
+    def __init__(self, db_path: Path | str = ":memory:") -> None:
+        self.db_path = str(db_path)
+        self._conn = sqlite3.connect(self.db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        try:
+            yield self._conn
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _init_schema(self) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('cost', 'revenue')),
+                    category TEXT NOT NULL,
+                    amount TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS budgets (
+                    category TEXT PRIMARY KEY,
+                    monthly_limit TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entries_created_at ON entries(created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category)"
+            )
+
+    def add_entry(self, entry: LedgerEntry) -> int:
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO entries (created_at, kind, category, amount, note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (entry.created_at, entry.kind, entry.category, str(entry.amount), entry.note),
+            )
+            return int(cursor.lastrowid)
+
+    def bulk_add(self, entries: Iterable[LedgerEntry]) -> int:
+        rows = [
+            (e.created_at, e.kind, e.category, str(e.amount), e.note)
+            for e in entries
+        ]
+        with self.transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO entries (created_at, kind, category, amount, note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def set_budget(self, category: str, monthly_limit: Decimal | str | float) -> None:
+        clean_category = category.strip().lower()
+        if not clean_category:
+            raise ValueError("Category cannot be empty.")
+        limit = to_decimal(monthly_limit)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO budgets (category, monthly_limit)
+                VALUES (?, ?)
+                ON CONFLICT(category) DO UPDATE SET monthly_limit = excluded.monthly_limit
+                """,
+                (clean_category, str(limit)),
+            )
+
+    def get_budgets(self) -> dict[str, Decimal]:
+        rows = self._conn.execute("SELECT category, monthly_limit FROM budgets").fetchall()
+        return {row["category"]: Decimal(row["monthly_limit"]) for row in rows}
+
+    def list_entries(
+        self,
+        *,
+        category: str | None = None,
+        kind: EntryKind | None = None,
+        since: str | None = None,
+    ) -> list[LedgerEntry]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip().lower())
+        if kind:
+            if kind not in VALID_KINDS:
+                raise ValueError(f"Invalid kind filter: {kind!r}")
+            clauses.append("kind = ?")
+            params.append(kind)
+        if since:
+            clauses.append("created_at >= ?")
+            params.append(since)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"""
+            SELECT id, created_at, kind, category, amount, note
+            FROM entries
+            {where_sql}
+            ORDER BY created_at ASC, id ASC
+        """
+        rows = self._conn.execute(query, params).fetchall()
+        return [
+            LedgerEntry(
+                entry_id=int(row["id"]),
+                created_at=str(row["created_at"]),
+                kind=row["kind"],
+                category=str(row["category"]),
+                amount=Decimal(row["amount"]),
+                note=str(row["note"]),
+            )
+            for row in rows
+        ]
+
+    def export_csv(self, path: Path) -> int:
+        entries = self.list_entries()
+        fieldnames = ["id", "created_at", "kind", "category", "amount", "note"]
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for e in entries:
+                writer.writerow(
+                    {
+                        "id": e.entry_id,
+                        "created_at": e.created_at,
+                        "kind": e.kind,
+                        "category": e.category,
+                        "amount": f"{e.amount:.2f}",
+                        "note": e.note,
+                    }
+                )
+        return len(entries)
+
+    def import_csv(self, path: Path) -> int:
+        loaded: list[LedgerEntry] = []
+        with path.open("r", newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                loaded.append(
+                    LedgerEntry(
+                        category=row["category"],
+                        amount=Decimal(row["amount"]),
+                        kind=row["kind"],  # type: ignore[arg-type]
+                        note=row.get("note", ""),
+                        created_at=row.get("created_at", ""),
+                    )
+                )
+        return self.bulk_add(loaded)
+
+
+class LedgerAnalytics:
+    """Computes KPIs, monthly rollups, running balances, and budget alerts."""
+
+    @staticmethod
+    def build_report(
+        entries: Iterable[LedgerEntry],
+        budgets: dict[str, Decimal] | None = None,
+    ) -> dict[str, object]:
+        items = list(entries)
+        budgets = budgets or {}
+
+        total_revenue = Decimal("0.00")
+        total_cost = Decimal("0.00")
+        running_balance = Decimal("0.00")
+
+        by_category: dict[str, dict[str, Decimal]] = {}
+        by_month: dict[str, dict[str, Decimal]] = {}
+        category_monthly_costs: dict[tuple[str, str], Decimal] = {}
+        cashflow_series: list[dict[str, object]] = []
+
+        for e in items:
+            if e.kind == "revenue":
+                total_revenue += e.amount
+            else:
+                total_cost += e.amount
+                key = (e.month_key, e.category)
+                category_monthly_costs[key] = category_monthly_costs.get(key, Decimal("0.00")) + e.amount
+
+            running_balance += e.signed_amount
+            cashflow_series.append(
+                {
+                    "created_at": e.created_at,
+                    "category": e.category,
+                    "kind": e.kind,
+                    "delta": float(e.signed_amount),
+                    "running_balance": float(running_balance),
+                }
+            )
+
+            cat_bucket = by_category.setdefault(
+                e.category, {"revenue": Decimal("0.00"), "cost": Decimal("0.00")}
+            )
+            cat_bucket[e.kind] += e.amount
+
+            month_bucket = by_month.setdefault(
+                e.month_key, {"revenue": Decimal("0.00"), "cost": Decimal("0.00")}
+            )
+            month_bucket[e.kind] += e.amount
+
+        net_profit = total_revenue - total_cost
+        roi_pct = (
+            ((net_profit / total_cost) * Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+            if total_cost > 0
+            else None
+        )
+        margin_pct = (
+            ((net_profit / total_revenue) * Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+            if total_revenue > 0
+            else None
+        )
+
+        alerts: list[dict[str, object]] = []
+        for (month, cat), spent in sorted(category_monthly_costs.items()):
+            limit = budgets.get(cat)
+            if limit is not None and spent > limit:
+                alerts.append(
+                    {
+                        "month": month,
+                        "category": cat,
+                        "spent": float(spent),
+                        "limit": float(limit),
+                        "over_by": float(spent - limit),
+                    }
+                )
+
+        return {
+            "count": len(items),
+            "total_revenue": float(total_revenue),
+            "total_cost": float(total_cost),
+            "net_profit": float(net_profit),
+            "roi_percent": float(roi_pct) if roi_pct is not None else None,
+            "margin_percent": float(margin_pct) if margin_pct is not None else None,
+            "by_category": {
+                cat: {
+                    "revenue": float(vals["revenue"]),
+                    "cost": float(vals["cost"]),
+                    "net": float(vals["revenue"] - vals["cost"]),
+                }
+                for cat, vals in sorted(by_category.items())
+            },
+            "by_month": {
+                month: {
+                    "revenue": float(vals["revenue"]),
+                    "cost": float(vals["cost"]),
+                    "net": float(vals["revenue"] - vals["cost"]),
+                }
+                for month, vals in sorted(by_month.items())
+            },
+            "budget_alerts": alerts,
+            "cashflow_series": cashflow_series,
+        }
+
+
+def seed_demo_data(store: LedgerStore) -> None:
+    store.set_budget("marketing", Decimal("400.00"))
+    store.set_budget("operations", Decimal("500.00"))
+    demo_rows = [
+        LedgerEntry("marketing", Decimal("250.00"), "cost", "Launch campaign", "2026-10-03T09:00:00+00:00"),
+        LedgerEntry("tooling", Decimal("120.00"), "cost", "Cloud & analytics", "2026-10-05T12:30:00+00:00"),
+        LedgerEntry("sales", Decimal("1450.00"), "revenue", "October orders", "2026-10-18T16:45:00+00:00"),
+        LedgerEntry("operations", Decimal("310.00"), "cost", "Packaging & fulfillment", "2026-11-02T10:15:00+00:00"),
+        LedgerEntry("marketing", Decimal("475.50"), "cost", "Holiday ads", "2026-11-10T14:20:00+00:00"),
+        LedgerEntry("sales", Decimal("1980.25"), "revenue", "Repeat customers", "2026-11-24T18:00:00+00:00"),
+    ]
+    store.bulk_add(demo_rows)
+
+
+def print_text_report(report: dict[str, object]) -> None:
+    print("=== Financial Ledger Summary ===")
+    print(f"Entries:       {report['count']}")
+    print(f"Total Revenue: ${report['total_revenue']:,.2f}")
+    print(f"Total Cost:    ${report['total_cost']:,.2f}")
+    print(f"Net Profit:    ${report['net_profit']:,.2f}")
+    print(f"ROI %:         {report['roi_percent']}%")
+    print(f"Margin %:      {report['margin_percent']}%")
+
+    print("\n--- By Category ---")
+    by_category: dict[str, dict[str, float]] = report["by_category"]  # type: ignore[assignment]
+    for cat, vals in by_category.items():
+        print(f"  {cat:<12} rev=${vals['revenue']:>8,.2f}  cost=${vals['cost']:>8,.2f}  net=${vals['net']:>8,.2f}")
+
+    alerts: list[dict[str, object]] = report["budget_alerts"]  # type: ignore[assignment]
+    if alerts:
+        print("\n--- Budget Alerts ---")
+        for alert in alerts:
+            print(
+                f"  [{alert['month']}] {alert['category']}: "
+                f"spent ${alert['spent']:,.2f} (limit ${alert['limit']:,.2f}, over by ${alert['over_by']:,.2f})"
+            )
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = LedgerStore(":memory:")
+        seed_demo_data(self.store)
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def test_totals_and_roi(self) -> None:
+        report = LedgerAnalytics.build_report(self.store.list_entries(), self.store.get_budgets())
+        self.assertEqual(report["count"], 6)
+        self.assertAlmostEqual(float(report["total_revenue"]), 3430.25)
+        self.assertAlmostEqual(float(report["total_cost"]), 1155.50)
+        self.assertAlmostEqual(float(report["net_profit"]), 2274.75)
+
+    def test_budget_alert_triggered(self) -> None:
+        report = LedgerAnalytics.build_report(self.store.list_entries(), self.store.get_budgets())
+        alerts = report["budget_alerts"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["month"], "2026-11")
+        self.assertEqual(alerts[0]["category"], "marketing")
+
+    def test_invalid_entry_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            LedgerEntry("sales", Decimal("-10.00"), "revenue")
+        with self.assertRaises(ValueError):
+            LedgerEntry("sales", Decimal("10.00"), "transfer")  # type: ignore[arg-type]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="SQLite-backed financial ledger & analytics CLI.")
+    parser.add_argument("--db", type=Path, default=Path("ledger.db"), help="Path to SQLite database.")
+    subparsers = parser.add_subparsers(dest="command", required=False)
+
+    subparsers.add_parser("seed", help="Populate database with sample entries and budgets.")
+
+    add_cmd = subparsers.add_parser("add", help="Record a new ledger entry.")
+    add_cmd.add_argument("--kind", choices=sorted(VALID_KINDS), required=True)
+    add_cmd.add_argument("--category", required=True)
+    add_cmd.add_argument("--amount", required=True)
+    add_cmd.add_argument("--note", default="")
+
+    budget_cmd = subparsers.add_parser("set-budget", help="Set monthly cost limit for a category.")
+    budget_cmd.add_argument("--category", required=True)
+    budget_cmd.add_argument("--limit", required=True)
+
+    report_cmd = subparsers.add_parser("report", help="Generate summary and analytics report.")
+    report_cmd.add_argument("--category")
+    report_cmd.add_argument("--kind", choices=sorted(VALID_KINDS))
+    report_cmd.add_argument("--since")
+    report_cmd.add_argument("--json", action="store_true")
+
+    exp_cmd = subparsers.add_parser("export-csv", help="Export ledger entries to CSV.")
+    exp_cmd.add_argument("path", type=Path)
+
+    imp_cmd = subparsers.add_parser("import-csv", help="Import ledger entries from CSV.")
+    imp_cmd.add_argument("path", type=Path)
+
+    subparsers.add_parser("test", help="Run built-in unit tests.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "test":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(LedgerTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+
+    store = LedgerStore(args.db)
+    try:
+        cmd = args.command or "demo"
+        if cmd == "demo":
+            if not store.list_entries():
+                seed_demo_data(store)
+            report = LedgerAnalytics.build_report(store.list_entries(), store.get_budgets())
+            print_text_report(report)
+        elif cmd == "seed":
+            seed_demo_data(store)
+            print(f"Seeded sample data into {args.db}.")
+        elif cmd == "add":
+            entry_id = store.add_entry(
+                LedgerEntry(args.category, Decimal(args.amount), args.kind, args.note)
+            )
+            print(f"Added entry #{entry_id}.")
+        elif cmd == "set-budget":
+            store.set_budget(args.category, Decimal(args.limit))
+            print(f"Set monthly budget for '{args.category}' to ${to_decimal(args.limit):,.2f}.")
+        elif cmd == "report":
+            entries = store.list_entries(category=args.category, kind=args.kind, since=args.since)
+            report = LedgerAnalytics.build_report(entries, store.get_budgets())
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print_text_report(report)
+        elif cmd == "export-csv":
+            count = store.export_csv(args.path)
+            print(f"Exported {count} entries to {args.path}.")
+        elif cmd == "import-csv":
+            count = store.import_csv(args.path)
+            print(f"Imported {count} entries from {args.path}.")
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
